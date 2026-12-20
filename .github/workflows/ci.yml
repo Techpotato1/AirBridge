@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'driver/**'
+      - 'scripts/**'
+      - '.github/workflows/ci.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'driver/**'
+      - 'scripts/**'
+      - '.github/workflows/ci.yml'
+
+jobs:
+  test-and-build:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Run unit tests
+        working-directory: app
+        run: cargo test --locked
+
+      - name: Build release binaries
+        working-directory: app
+        run: cargo build --release --locked
+
+      - name: Upload built executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: airbridge-windows-x64-binaries
+          path: |
+            app/target/release/airbridge.exe
+            app/target/release/airbridge-probe.exe

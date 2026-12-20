@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - 'driver/**'
+      - 'scripts/**'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'Optional version tag to create and release (e.g. v0.1.1). Leave blank to update latest.'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      RUSTFLAGS: '-D warnings'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+
+      - name: Run unit tests
+        working-directory: app
+        run: cargo test --locked
+
+      - name: Build release binaries
+        working-directory: app
+        run: cargo build --release --locked
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $PWD 'dist\AirBridge-windows-x64'
+          $dist  = Join-Path $PWD 'dist'
+          New-Item -ItemType Directory -Force -Path $stage, "$stage\driver", "$stage\scripts" | Out-Null
+
+          Copy-Item 'app\target\release\airbridge.exe'       "$stage\airbridge.exe"
+          Copy-Item 'app\target\release\airbridge-probe.exe' "$stage\airbridge-probe.exe"
+          Copy-Item 'README.md'                              "$stage\README.md"
+          Copy-Item 'LICENSE'                                "$stage\LICENSE"
+          Copy-Item 'driver\driver.h', 'driver\driver.c', 'driver\AirBridgeL2cap.inf' "$stage\driver\"
+          Copy-Item 'scripts\build-and-sign.ps1', 'scripts\set-did-apple.ps1'        "$stage\scripts\"
+
+          Compress-Archive -Path "$stage\*" -DestinationPath "$dist\AirBridge-windows-x64.zip" -Force
+          Copy-Item 'app\target\release\airbridge.exe'       "$dist\airbridge.exe"
+          Copy-Item 'app\target\release\airbridge-probe.exe' "$dist\airbridge-probe.exe"
+
+          $files = @(
+            'AirBridge-windows-x64.zip',
+            'airbridge.exe',
+            'airbridge-probe.exe'
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path (Join-Path $dist $f) -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          $lines | Set-Content -Path "$dist\SHA256SUMS.txt" -Encoding UTF8
+          Get-Content "$dist\SHA256SUMS.txt"
+
+      - name: Determine release tag and metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $shortSha = git rev-parse --short HEAD
+          $eventName = '${{ github.event_name }}'
+          $refType = '${{ github.ref_type }}'
+          $refName = '${{ github.ref_name }}'
+          $manualTag = '${{ inputs.version_tag }}'.Trim()
+
+          if ($eventName -eq 'push' -and $refType -eq 'tag' -and $refName.StartsWith('v')) {
+            $tag = $refName
+            $name = "AirBridge $tag"
+            $genNotes = 'true'
+            $body = "Versioned release built automatically from ``$shortSha``."
+          } elseif ($eventName -eq 'workflow_dispatch' -and $manualTag -ne '') {
+            if (-not $manualTag.StartsWith('v')) {
+              throw "version_tag must start with 'v' (got '$manualTag')."
+            }
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -f $manualTag $env:GITHUB_SHA
+            git push -f origin "refs/tags/$manualTag"
+            $tag = $manualTag
+            $name = "AirBridge $tag"
+            $genNotes = 'true'
+            $body = "Versioned release built manually from ``$shortSha``."
+          } else {
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git tag -f latest $env:GITHUB_SHA
+            git push -f origin refs/tags/latest
+            $tag = 'latest'
+            $name = "AirBridge Latest Build ($shortSha)"
+            $genNotes = 'false'
+            $body = @(
+              "Automatically built from ``main`` commit ``$shortSha``."
+              ""
+              "### Assets"
+              "- ``AirBridge-windows-x64.zip`` — Full package (``airbridge.exe``, ``airbridge-probe.exe``, KMDF driver source, PowerShell setup scripts, README, LICENSE)"
+              "- ``airbridge.exe`` — Standalone Windows 11 system-tray app"
+              "- ``airbridge-probe.exe`` — Interactive L2CAP/AACP protocol probe"
+              "- ``SHA256SUMS.txt`` — SHA-256 checksums for all assets"
+            ) -join "`n"
+          }
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+          "gen_notes=$genNotes" >> $env:GITHUB_OUTPUT
+          "body<<EOF" >> $env:GITHUB_OUTPUT
+          $body >> $env:GITHUB_OUTPUT
+          "EOF" >> $env:GITHUB_OUTPUT
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          body: ${{ steps.meta.outputs.body }}
+          generate_release_notes: ${{ steps.meta.outputs.gen_notes }}
+          prerelease: false
+          make_latest: true
+          files: |
+            dist/AirBridge-windows-x64.zip
+            dist/airbridge.exe
+            dist/airbridge-probe.exe
+            dist/SHA256SUMS.txt

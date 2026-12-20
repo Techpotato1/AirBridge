@@ -1,0 +1,23 @@
+# Rust build outputs
+/app/target/
+**/*.rs.bk
+
+# KMDF driver build & signing outputs (never commit binaries/certs)
+/driver/out/
+*.sys
+*.cat
+*.cer
+*.pfx
+*.obj
+*.pdb
+*.lib
+*.exp
+*.ilk
+
+# Logs & OS/editor clutter
+*.log
+/dist/
+.DS_Store
+Thumbs.db
+.vs/
+.vscode/
