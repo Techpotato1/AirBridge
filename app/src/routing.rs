@@ -24,6 +24,7 @@ pub struct RoutingConfig {
     pub playing_app: String,
     pub auto_switch: bool,
     pub auto_return_to_windows: bool,
+    pub ignore_windows_notifications: bool,
     pub windows_audio_start_debounce: Duration,
     pub windows_audio_stop_debounce: Duration,
     pub peer_stop_grace: Duration,
@@ -38,6 +39,7 @@ impl Default for RoutingConfig {
             playing_app: "com.airbridge.Windows".to_string(),
             auto_switch: true,
             auto_return_to_windows: true,
+            ignore_windows_notifications: true,
             windows_audio_start_debounce: DEFAULT_WINDOWS_START_DEBOUNCE,
             windows_audio_stop_debounce: DEFAULT_WINDOWS_STOP_DEBOUNCE,
             peer_stop_grace: DEFAULT_PEER_STOP_GRACE,
@@ -133,10 +135,12 @@ pub enum RoutingInput {
     A2dpEndpointChanged { present: bool },
     AapEvent(AapEvent),
     WindowsAudioChanged { active: bool },
+    WindowsAudioActivity { active: bool, is_notification: bool },
     ManualClaim,
     ManualRelease,
     SetAutoSwitch(bool),
     SetAutoReturn(bool),
+    SetIgnoreWindowsNotifications(bool),
     Tick,
 }
 
@@ -226,7 +230,13 @@ impl RoutingEngine {
                 self.handle_aap_event(event, now, &mut actions);
             }
             RoutingInput::WindowsAudioChanged { active } => {
-                self.handle_windows_audio_changed(active, now, &mut actions);
+                self.handle_windows_audio_changed(active, false, now, &mut actions);
+            }
+            RoutingInput::WindowsAudioActivity {
+                active,
+                is_notification,
+            } => {
+                self.handle_windows_audio_changed(active, is_notification, now, &mut actions);
             }
             RoutingInput::ManualClaim => {
                 self.clear_timers();
@@ -266,6 +276,9 @@ impl RoutingEngine {
                     self.state.pending_auto_return_at = None;
                 }
             }
+            RoutingInput::SetIgnoreWindowsNotifications(enabled) => {
+                self.config.ignore_windows_notifications = enabled;
+            }
             RoutingInput::Tick => {
                 self.handle_tick(now, &mut actions);
             }
@@ -282,6 +295,7 @@ impl RoutingEngine {
     fn handle_windows_audio_changed(
         &mut self,
         active: bool,
+        is_notification: bool,
         now: Instant,
         actions: &mut Vec<RoutingAction>,
     ) {
@@ -293,6 +307,16 @@ impl RoutingEngine {
         if active {
             // Audio resumed -> cancel any pending idle release.
             self.state.pending_windows_release_at = None;
+            if is_notification
+                && self.config.ignore_windows_notifications
+                && (!self.state.connected || self.state.owner != ActiveOwner::Windows)
+            {
+                actions.push(RoutingAction::Log(
+                    "Ignoring Windows notification sound; not switching back to Windows."
+                        .to_string(),
+                ));
+                return;
+            }
             if self.config.auto_switch
                 && (!self.state.connected || self.state.owner != ActiveOwner::Windows)
             {
@@ -1307,5 +1331,95 @@ mod tests {
         assert!(labels[2].contains("OWNS_CONNECTION=0"));
         assert_eq!(engine.state().owner, ActiveOwner::Idle);
         assert_eq!(engine.state().owns_connection, Some(false));
+    }
+
+    #[test]
+    fn test_ignore_windows_notifications_blocks_switch_when_enabled() {
+        let (mut engine, t0) = make_engine();
+        assert!(engine.config().ignore_windows_notifications);
+
+        engine.handle(
+            RoutingInput::AapEvent(AapEvent::AudioSourceChanged {
+                mac: IPHONE_MAC,
+                source_type: AudioSourceType::Media,
+            }),
+            t0,
+        );
+        assert_eq!(engine.state().owner, ActiveOwner::Peer(IPHONE_MAC));
+
+        // Windows gets a notification sound -> ignored.
+        engine.handle(
+            RoutingInput::WindowsAudioActivity {
+                active: true,
+                is_notification: true,
+            },
+            t0 + Duration::from_secs(1),
+        );
+        let after_ignored = engine.handle(RoutingInput::Tick, t0 + Duration::from_secs(2));
+        assert!(packet_labels(&after_ignored).is_empty());
+        assert_eq!(engine.state().owner, ActiveOwner::Peer(IPHONE_MAC));
+
+        // Reset audio idle, disable ignoring notifications -> notification DOES claim.
+        engine.handle(
+            RoutingInput::WindowsAudioActivity {
+                active: false,
+                is_notification: false,
+            },
+            t0 + Duration::from_secs(3),
+        );
+        engine.handle(
+            RoutingInput::SetIgnoreWindowsNotifications(false),
+            t0 + Duration::from_secs(3),
+        );
+        engine.handle(
+            RoutingInput::WindowsAudioActivity {
+                active: true,
+                is_notification: true,
+            },
+            t0 + Duration::from_secs(4),
+        );
+        let after_allowed = engine.handle(
+            RoutingInput::Tick,
+            t0 + Duration::from_secs(4) + Duration::from_millis(400),
+        );
+        assert_eq!(packet_labels(&after_allowed).len(), 3);
+        assert_eq!(engine.state().owner, ActiveOwner::Windows);
+    }
+
+    #[test]
+    fn test_ignore_windows_notifications_blocks_reconnect_but_allows_real_media() {
+        let cfg = RoutingConfig::new(Some(WINDOWS_MAC), "Windows");
+        let mut engine = RoutingEngine::new(cfg);
+        let t0 = Instant::now();
+
+        engine.handle(
+            RoutingInput::WindowsAudioActivity {
+                active: true,
+                is_notification: true,
+            },
+            t0,
+        );
+        let after_notif = engine.handle(RoutingInput::Tick, t0 + Duration::from_secs(2));
+        assert!(!has_request_reconnect(&after_notif));
+
+        engine.handle(
+            RoutingInput::WindowsAudioActivity {
+                active: false,
+                is_notification: false,
+            },
+            t0 + Duration::from_secs(3),
+        );
+        engine.handle(
+            RoutingInput::WindowsAudioActivity {
+                active: true,
+                is_notification: false,
+            },
+            t0 + Duration::from_secs(4),
+        );
+        let after_media = engine.handle(
+            RoutingInput::Tick,
+            t0 + Duration::from_secs(4) + Duration::from_millis(400),
+        );
+        assert!(has_request_reconnect(&after_media));
     }
 }

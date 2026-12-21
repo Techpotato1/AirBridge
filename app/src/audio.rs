@@ -74,6 +74,28 @@ pub fn is_airpods_a2dp_name(name: &str) -> bool {
         && !lower.contains("ag audio")
 }
 
+/// Returns `true` when an active WASAPI render session name corresponds to a Windows
+/// system/notification sound host rather than user media playback.
+pub fn is_notification_sound_app(app: Option<&str>) -> bool {
+    let Some(name) = app else {
+        return false;
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "system sounds"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "searchhost"
+            | "runtimebroker"
+            | "lockapp"
+            | "textinputhost"
+            | "systemsettings"
+            | "wermgr"
+            | "consent"
+    )
+}
+
 /// Returns `true` when two [`AudioActivity`] snapshots differ meaningfully enough
 /// to emit an immediate update from [`AudioMonitor`].
 fn activity_changed(prev: &AudioActivity, curr: &AudioActivity) -> bool {
@@ -735,6 +757,16 @@ mod tests {
         );
         assert_eq!(clean_app_name_from_path(""), None);
         assert_eq!(clean_app_name_from_path(".exe"), Some(".exe".to_string()));
+    }
+
+    #[test]
+    fn notification_sound_app_detection() {
+        assert!(is_notification_sound_app(Some("System Sounds")));
+        assert!(is_notification_sound_app(Some("ShellExperienceHost")));
+        assert!(is_notification_sound_app(Some("  runtimebroker  ")));
+        assert!(!is_notification_sound_app(Some("vivaldi")));
+        assert!(!is_notification_sound_app(Some("Spotify")));
+        assert!(!is_notification_sound_app(None));
     }
 
     #[test]

@@ -117,6 +117,7 @@ fn build_tray_status(
         battery_summary,
         auto_switch: cfg.auto_switch,
         auto_return: cfg.auto_return_to_windows,
+        ignore_windows_notifications: cfg.ignore_windows_notifications,
         notifications_enabled,
         run_at_logon,
         icon_state,
@@ -190,7 +191,8 @@ fn main() {
 
     let mut run_at_logon = tray::is_run_at_logon_enabled();
     let mut notifications_enabled = tray::is_notifications_enabled();
-    let config = RoutingConfig::new(local_mac, "Windows");
+    let mut config = RoutingConfig::new(local_mac, "Windows");
+    config.ignore_windows_notifications = tray::is_ignore_windows_notifications_enabled();
     let mut engine = RoutingEngine::new(config);
 
     let initial_status = build_tray_status(&engine, run_at_logon, notifications_enabled);
@@ -285,16 +287,20 @@ fn main() {
             }
 
             if last_audio_active != Some(activity.active) {
+                let is_notification =
+                    audio::is_notification_sound_app(activity.active_app.as_deref());
                 logger.log(&format!(
-                    "[AUDIO] Windows audio -> {} (peak={:.4}, app={:?})",
+                    "[AUDIO] Windows audio -> {} (peak={:.4}, app={:?}, notif={})",
                     if activity.active { "ACTIVE" } else { "IDLE" },
                     activity.peak,
-                    activity.active_app
+                    activity.active_app,
+                    is_notification
                 ));
                 last_audio_active = Some(activity.active);
                 let actions = engine.handle(
-                    RoutingInput::WindowsAudioChanged {
+                    RoutingInput::WindowsAudioActivity {
                         active: activity.active,
+                        is_notification,
                     },
                     now,
                 );
@@ -333,6 +339,29 @@ fn main() {
                         next
                     ));
                     let actions = engine.handle(RoutingInput::SetAutoReturn(next), now);
+                    execute_actions(actions, &l2cap, &mut logger);
+                    status_dirty = true;
+                }
+                TrayCommand::ToggleIgnoreWindowsNotifications => {
+                    let next = !engine.config().ignore_windows_notifications;
+                    match tray::set_ignore_windows_notifications(next) {
+                        Ok(()) => {
+                            logger.log(&format!(
+                                "[TRAY] Ignore Windows Notification Sounds -> {}",
+                                next
+                            ));
+                        }
+                        Err(e) => {
+                            logger.log(&format!(
+                                "[TRAY-ERR] Failed to persist ignore notifications setting: {}",
+                                e
+                            ));
+                        }
+                    }
+                    let actions = engine.handle(
+                        RoutingInput::SetIgnoreWindowsNotifications(next),
+                        now,
+                    );
                     execute_actions(actions, &l2cap, &mut logger);
                     status_dirty = true;
                 }

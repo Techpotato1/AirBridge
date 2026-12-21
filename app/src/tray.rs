@@ -35,6 +35,7 @@ pub struct TrayStatus {
     pub battery_summary: String,
     pub auto_switch: bool,
     pub auto_return: bool,
+    pub ignore_windows_notifications: bool,
     pub notifications_enabled: bool,
     pub run_at_logon: bool,
     pub icon_state: TrayIconState,
@@ -48,6 +49,7 @@ impl Default for TrayStatus {
             battery_summary: "L -- | R -- | Case --".to_string(),
             auto_switch: true,
             auto_return: true,
+            ignore_windows_notifications: true,
             notifications_enabled: true,
             run_at_logon: false,
             icon_state: TrayIconState::Disconnected,
@@ -62,6 +64,7 @@ pub enum TrayCommand {
     ReleaseNow,
     ToggleAutoSwitch,
     ToggleAutoReturn,
+    ToggleIgnoreWindowsNotifications,
     ToggleNotifications,
     ToggleRunAtLogon,
     Quit,
@@ -255,6 +258,32 @@ impl TrayApp {
     }
 }
 
+/// Checks whether ignoring Windows notification sounds is enabled in
+/// `HKCU\Software\AirBridge`. Defaults to `true` when the setting has not been saved yet.
+pub fn is_ignore_windows_notifications_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::reg_get_bool_default_true(win_impl::IGNORE_WIN_NOTIFS_VALUE_NAME)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Persists whether Windows notification sounds should be ignored when auto-switching.
+pub fn set_ignore_windows_notifications(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::reg_set_bool(win_impl::IGNORE_WIN_NOTIFS_VALUE_NAME, enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows registry settings are only supported on Windows".to_string())
+    }
+}
+
 /// Checks whether device-switch notifications are enabled in `HKCU\Software\AirBridge`.
 /// Defaults to `true` when the setting has not been saved yet.
 pub fn is_notifications_enabled() -> bool {
@@ -359,11 +388,13 @@ mod win_impl {
     const CMD_TOGGLE_RUN_AT_LOGON: usize = 1006;
     const CMD_QUIT: usize = 1007;
     const CMD_TOGGLE_NOTIFICATIONS: usize = 1008;
+    const CMD_TOGGLE_IGNORE_WIN_NOTIFS: usize = 1009;
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE_NAME: &str = "AirBridge";
     const SETTINGS_SUBKEY: &str = "Software\\AirBridge";
     const NOTIFICATIONS_VALUE_NAME: &str = "SwitchNotifications";
+    pub(super) const IGNORE_WIN_NOTIFS_VALUE_NAME: &str = "IgnoreWindowsNotifications";
 
     struct TrayIcons {
         windows_active: HICON,
@@ -628,6 +659,9 @@ mod win_impl {
                     CMD_RELEASE_NOW => Some(TrayCommand::ReleaseNow),
                     CMD_TOGGLE_AUTO_SWITCH => Some(TrayCommand::ToggleAutoSwitch),
                     CMD_TOGGLE_AUTO_RETURN => Some(TrayCommand::ToggleAutoReturn),
+                    CMD_TOGGLE_IGNORE_WIN_NOTIFS => {
+                        Some(TrayCommand::ToggleIgnoreWindowsNotifications)
+                    }
                     CMD_TOGGLE_NOTIFICATIONS => Some(TrayCommand::ToggleNotifications),
                     CMD_TOGGLE_RUN_AT_LOGON => Some(TrayCommand::ToggleRunAtLogon),
                     CMD_QUIT => Some(TrayCommand::Quit),
@@ -748,6 +782,7 @@ mod win_impl {
         let release_label = to_wide("Release to iPhone");
         let auto_switch_label = to_wide("Auto-Switch Enabled");
         let auto_return_label = to_wide("Auto-Return When iPhone Stops");
+        let ignore_win_notif_label = to_wide("Ignore Windows Notification Sounds");
         let notif_label = to_wide("Show Switch Notifications");
         let logon_label = to_wide("Start at Windows Logon");
         let quit_label = to_wide("Quit AirBridge");
@@ -809,6 +844,19 @@ mod win_impl {
             auto_return_flags,
             CMD_TOGGLE_AUTO_RETURN,
             PCWSTR(auto_return_label.as_ptr()),
+        );
+
+        let ignore_win_notif_flags = MF_STRING
+            | if snapshot.ignore_windows_notifications {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(
+            menu,
+            ignore_win_notif_flags,
+            CMD_TOGGLE_IGNORE_WIN_NOTIFS,
+            PCWSTR(ignore_win_notif_label.as_ptr()),
         );
 
         let notif_flags = MF_STRING
@@ -1001,9 +1049,9 @@ mod win_impl {
         }
     }
 
-    pub fn reg_is_notifications_enabled() -> bool {
+    pub fn reg_get_bool_default_true(name: &str) -> bool {
         let subkey = to_wide(SETTINGS_SUBKEY);
-        let value_name = to_wide(NOTIFICATIONS_VALUE_NAME);
+        let value_name = to_wide(name);
         unsafe {
             let mut hkey = HKEY::default();
             let rc = RegOpenKeyExW(
@@ -1035,9 +1083,9 @@ mod win_impl {
         }
     }
 
-    pub fn reg_set_notifications_enabled(enabled: bool) -> Result<(), String> {
+    pub fn reg_set_bool(name: &str, enabled: bool) -> Result<(), String> {
         let subkey = to_wide(SETTINGS_SUBKEY);
-        let value_name = to_wide(NOTIFICATIONS_VALUE_NAME);
+        let value_name = to_wide(name);
 
         unsafe {
             let mut hkey = HKEY::default();
@@ -1072,6 +1120,14 @@ mod win_impl {
                 Err(format!("RegSetValueExW failed: {:?}", wrc))
             }
         }
+    }
+
+    pub fn reg_is_notifications_enabled() -> bool {
+        reg_get_bool_default_true(NOTIFICATIONS_VALUE_NAME)
+    }
+
+    pub fn reg_set_notifications_enabled(enabled: bool) -> Result<(), String> {
+        reg_set_bool(NOTIFICATIONS_VALUE_NAME, enabled)
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -1150,6 +1206,7 @@ mod tests {
     #[test]
     fn notifications_enabled_by_default_and_formatted_safely() {
         assert!(TrayStatus::default().notifications_enabled);
+        assert!(TrayStatus::default().ignore_windows_notifications);
         let (title, body) = format_switch_notification("Windows");
         assert_eq!(title, "AirBridge");
         assert_eq!(body, "Switched audio to Windows");
