@@ -83,7 +83,11 @@ fn open_rotating_log(path: &PathBuf) -> Option<File> {
     OpenOptions::new().create(true).append(true).open(path).ok()
 }
 
-fn build_tray_status(engine: &RoutingEngine, run_at_logon: bool) -> TrayStatus {
+fn build_tray_status(
+    engine: &RoutingEngine,
+    run_at_logon: bool,
+    notifications_enabled: bool,
+) -> TrayStatus {
     let state = engine.state();
     let cfg = engine.config();
 
@@ -113,6 +117,7 @@ fn build_tray_status(engine: &RoutingEngine, run_at_logon: bool) -> TrayStatus {
         battery_summary,
         auto_switch: cfg.auto_switch,
         auto_return: cfg.auto_return_to_windows,
+        notifications_enabled,
         run_at_logon,
         icon_state,
     }
@@ -184,10 +189,11 @@ fn main() {
     ));
 
     let mut run_at_logon = tray::is_run_at_logon_enabled();
+    let mut notifications_enabled = tray::is_notifications_enabled();
     let config = RoutingConfig::new(local_mac, "Windows");
     let mut engine = RoutingEngine::new(config);
 
-    let initial_status = build_tray_status(&engine, run_at_logon);
+    let initial_status = build_tray_status(&engine, run_at_logon, notifications_enabled);
     let (tray_handle, tray_rx, tray_thread) = match TrayApp::spawn(initial_status) {
         Ok(parts) => parts,
         Err(e) => {
@@ -208,6 +214,7 @@ fn main() {
     let mut last_endpoint_present: Option<bool> = None;
     let mut last_audio_active: Option<bool> = None;
     let mut last_airpods_default: Option<bool> = None;
+    let mut last_notified_owner: ActiveOwner = ActiveOwner::Unknown;
     let mut next_tick = Instant::now() + TICK_INTERVAL;
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
@@ -227,6 +234,7 @@ fn main() {
                     logger.log(&format!("[TRANSPORT] Disconnected: {}", reason));
                     let actions = engine.handle(RoutingInput::TransportDisconnected, now);
                     execute_actions(actions, &l2cap, &mut logger);
+                    last_notified_owner = ActiveOwner::Unknown;
                     status_dirty = true;
                 }
                 TransportEvent::Packet { raw, event } => {
@@ -328,6 +336,25 @@ fn main() {
                     execute_actions(actions, &l2cap, &mut logger);
                     status_dirty = true;
                 }
+                TrayCommand::ToggleNotifications => {
+                    let next = !notifications_enabled;
+                    match tray::set_notifications_enabled(next) {
+                        Ok(()) => {
+                            notifications_enabled = next;
+                            logger.log(&format!(
+                                "[TRAY] Show Switch Notifications -> {}",
+                                notifications_enabled
+                            ));
+                        }
+                        Err(e) => {
+                            logger.log(&format!(
+                                "[TRAY-ERR] Failed to update notifications setting: {}",
+                                e
+                            ));
+                        }
+                    }
+                    status_dirty = true;
+                }
                 TrayCommand::ToggleRunAtLogon => {
                     let desired = !run_at_logon;
                     match tray::set_run_at_logon(desired) {
@@ -371,7 +398,22 @@ fn main() {
         }
 
         if status_dirty {
-            tray_handle.update_status(build_tray_status(&engine, run_at_logon));
+            let new_status = build_tray_status(&engine, run_at_logon, notifications_enabled);
+            let owner_label = new_status.owner_label.clone();
+            tray_handle.update_status(new_status);
+
+            let current_owner = engine.state().owner;
+            if engine.state().connected
+                && current_owner != last_notified_owner
+                && matches!(current_owner, ActiveOwner::Windows | ActiveOwner::Peer(_))
+            {
+                if last_notified_owner != ActiveOwner::Unknown && notifications_enabled {
+                    let (title, body) = tray::format_switch_notification(&owner_label);
+                    tray_handle.show_notification(&title, &body);
+                    logger.log(&format!("[NOTIFY] {}", body));
+                }
+                last_notified_owner = current_owner;
+            }
         }
 
         // Sleep briefly to keep CPU near 0% while remaining responsive to commands/events.

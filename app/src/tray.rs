@@ -35,6 +35,7 @@ pub struct TrayStatus {
     pub battery_summary: String,
     pub auto_switch: bool,
     pub auto_return: bool,
+    pub notifications_enabled: bool,
     pub run_at_logon: bool,
     pub icon_state: TrayIconState,
 }
@@ -47,6 +48,7 @@ impl Default for TrayStatus {
             battery_summary: "L -- | R -- | Case --".to_string(),
             auto_switch: true,
             auto_return: true,
+            notifications_enabled: true,
             run_at_logon: false,
             icon_state: TrayIconState::Disconnected,
         }
@@ -60,8 +62,17 @@ pub enum TrayCommand {
     ReleaseNow,
     ToggleAutoSwitch,
     ToggleAutoReturn,
+    ToggleNotifications,
     ToggleRunAtLogon,
     Quit,
+}
+
+/// Formats a device-switch notification `(title, body)` respecting Win32 `szInfoTitle` (63)
+/// and `szInfo` (255) UTF-16 limits.
+pub fn format_switch_notification(new_owner_label: &str) -> (String, String) {
+    let title = truncate_utf16_chars("AirBridge", 63);
+    let body = truncate_utf16_chars(&format!("Switched audio to {}", new_owner_label), 255);
+    (title, body)
 }
 
 /// Formats the tray hover tooltip (truncated to fit Win32 `szTip` 127-char limit).
@@ -166,6 +177,7 @@ pub fn render_icon_bgra(state: TrayIconState) -> [u8; 16 * 16 * 4] {
 #[derive(Clone)]
 pub struct TrayHandle {
     status: Arc<Mutex<TrayStatus>>,
+    pending_notification: Arc<Mutex<Option<(String, String)>>>,
     hwnd_raw: isize,
 }
 
@@ -181,6 +193,28 @@ impl TrayHandle {
         #[cfg(windows)]
         {
             win_impl::post_update(self.hwnd_raw);
+        }
+    }
+
+    /// Shows a quiet balloon notification if `notifications_enabled` is true.
+    pub fn show_notification(&self, title: &str, message: &str) {
+        let enabled = self
+            .status
+            .lock()
+            .map(|g| g.notifications_enabled)
+            .unwrap_or(false);
+        if !enabled {
+            return;
+        }
+        if let Ok(mut guard) = self.pending_notification.lock() {
+            *guard = Some((
+                truncate_utf16_chars(title, 63),
+                truncate_utf16_chars(message, 255),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            win_impl::post_notify(self.hwnd_raw);
         }
     }
 
@@ -208,14 +242,42 @@ impl TrayApp {
         #[cfg(not(windows))]
         {
             let status = Arc::new(Mutex::new(initial_status));
+            let pending_notification = Arc::new(Mutex::new(None));
             let (_tx, rx) = mpsc::channel();
             let handle = TrayHandle {
                 status,
+                pending_notification,
                 hwnd_raw: 0,
             };
             let thread = std::thread::spawn(|| {});
             Ok((handle, rx, thread))
         }
+    }
+}
+
+/// Checks whether device-switch notifications are enabled in `HKCU\Software\AirBridge`.
+/// Defaults to `true` when the setting has not been saved yet.
+pub fn is_notifications_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        win_impl::reg_is_notifications_enabled()
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Persists device-switch notification preference under `HKCU\Software\AirBridge`.
+pub fn set_notifications_enabled(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        win_impl::reg_set_notifications_enabled(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows registry settings are only supported on Windows".to_string())
     }
 }
 
@@ -261,12 +323,13 @@ mod win_impl {
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-        HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+        RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND,
+        NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
@@ -283,6 +346,7 @@ mod win_impl {
     const WM_TRAY_CALLBACK: u32 = WM_APP + 100;
     const WM_APP_UPDATE_STATUS: u32 = WM_APP + 1;
     const WM_APP_SHUTDOWN: u32 = WM_APP + 2;
+    const WM_APP_NOTIFY: u32 = WM_APP + 3;
 
     const TRAY_ICON_ID: u32 = 1;
 
@@ -294,9 +358,12 @@ mod win_impl {
     const CMD_TOGGLE_AUTO_RETURN: usize = 1005;
     const CMD_TOGGLE_RUN_AT_LOGON: usize = 1006;
     const CMD_QUIT: usize = 1007;
+    const CMD_TOGGLE_NOTIFICATIONS: usize = 1008;
 
     const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
     const RUN_VALUE_NAME: &str = "AirBridge";
+    const SETTINGS_SUBKEY: &str = "Software\\AirBridge";
+    const NOTIFICATIONS_VALUE_NAME: &str = "SwitchNotifications";
 
     struct TrayIcons {
         windows_active: HICON,
@@ -338,6 +405,7 @@ mod win_impl {
 
     struct WindowState {
         status: Arc<Mutex<TrayStatus>>,
+        pending_notification: Arc<Mutex<Option<(String, String)>>>,
         cmd_tx: mpsc::Sender<TrayCommand>,
         icons: TrayIcons,
         taskbar_created_msg: u32,
@@ -351,6 +419,16 @@ mod win_impl {
         unsafe {
             let hwnd = HWND(hwnd_raw as *mut c_void);
             let _ = PostMessageW(hwnd, WM_APP_UPDATE_STATUS, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub fn post_notify(hwnd_raw: isize) {
+        if hwnd_raw == 0 {
+            return;
+        }
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut c_void);
+            let _ = PostMessageW(hwnd, WM_APP_NOTIFY, WPARAM(0), LPARAM(0));
         }
     }
 
@@ -368,14 +446,16 @@ mod win_impl {
         initial_status: TrayStatus,
     ) -> Result<(TrayHandle, mpsc::Receiver<TrayCommand>, JoinHandle<()>), String> {
         let shared_status = Arc::new(Mutex::new(initial_status));
+        let pending_notification = Arc::new(Mutex::new(None));
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<isize, String>>(1);
 
         let status_for_thread = shared_status.clone();
+        let notif_for_thread = pending_notification.clone();
         let thread = std::thread::Builder::new()
             .name("airbridge-tray".to_string())
             .spawn(move || {
-                run_tray_thread(status_for_thread, cmd_tx, ready_tx);
+                run_tray_thread(status_for_thread, notif_for_thread, cmd_tx, ready_tx);
             })
             .map_err(|e| format!("Failed to spawn tray thread: {}", e))?;
 
@@ -385,6 +465,7 @@ mod win_impl {
 
         let handle = TrayHandle {
             status: shared_status,
+            pending_notification,
             hwnd_raw,
         };
         Ok((handle, cmd_rx, thread))
@@ -392,6 +473,7 @@ mod win_impl {
 
     fn run_tray_thread(
         status: Arc<Mutex<TrayStatus>>,
+        pending_notification: Arc<Mutex<Option<(String, String)>>>,
         cmd_tx: mpsc::Sender<TrayCommand>,
         ready_tx: mpsc::SyncSender<Result<isize, String>>,
     ) {
@@ -434,6 +516,7 @@ mod win_impl {
 
         let state_box = Box::new(WindowState {
             status,
+            pending_notification,
             cmd_tx,
             icons,
             taskbar_created_msg,
@@ -515,6 +598,13 @@ mod win_impl {
             return LRESULT(0);
         }
 
+        if msg == WM_APP_NOTIFY {
+            if let Some(state) = get_window_state(hwnd) {
+                show_pending_notification(hwnd, state);
+            }
+            return LRESULT(0);
+        }
+
         if msg == WM_APP_SHUTDOWN {
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
@@ -538,6 +628,7 @@ mod win_impl {
                     CMD_RELEASE_NOW => Some(TrayCommand::ReleaseNow),
                     CMD_TOGGLE_AUTO_SWITCH => Some(TrayCommand::ToggleAutoSwitch),
                     CMD_TOGGLE_AUTO_RETURN => Some(TrayCommand::ToggleAutoReturn),
+                    CMD_TOGGLE_NOTIFICATIONS => Some(TrayCommand::ToggleNotifications),
                     CMD_TOGGLE_RUN_AT_LOGON => Some(TrayCommand::ToggleRunAtLogon),
                     CMD_QUIT => Some(TrayCommand::Quit),
                     _ => None,
@@ -604,6 +695,32 @@ mod win_impl {
         }
     }
 
+    unsafe fn show_pending_notification(hwnd: HWND, state: &mut WindowState) {
+        if !state.icon_added {
+            return;
+        }
+        let pending = state
+            .pending_notification
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        let Some((title, body)) = pending else {
+            return;
+        };
+
+        let mut nid = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: TRAY_ICON_ID,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_INFO | NIIF_NOSOUND,
+            ..Default::default()
+        };
+        write_wide_fixed(&title, &mut nid.szInfoTitle);
+        write_wide_fixed(&body, &mut nid.szInfo);
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    }
+
     unsafe fn remove_notify_icon(hwnd: HWND) {
         let nid = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -631,6 +748,7 @@ mod win_impl {
         let release_label = to_wide("Release to iPhone");
         let auto_switch_label = to_wide("Auto-Switch Enabled");
         let auto_return_label = to_wide("Auto-Return When iPhone Stops");
+        let notif_label = to_wide("Show Switch Notifications");
         let logon_label = to_wide("Start at Windows Logon");
         let quit_label = to_wide("Quit AirBridge");
 
@@ -691,6 +809,19 @@ mod win_impl {
             auto_return_flags,
             CMD_TOGGLE_AUTO_RETURN,
             PCWSTR(auto_return_label.as_ptr()),
+        );
+
+        let notif_flags = MF_STRING
+            | if snapshot.notifications_enabled {
+                MF_CHECKED
+            } else {
+                MF_UNCHECKED
+            };
+        let _ = AppendMenuW(
+            menu,
+            notif_flags,
+            CMD_TOGGLE_NOTIFICATIONS,
+            PCWSTR(notif_label.as_ptr()),
         );
 
         let logon_flags = MF_STRING
@@ -870,6 +1001,79 @@ mod win_impl {
         }
     }
 
+    pub fn reg_is_notifications_enabled() -> bool {
+        let subkey = to_wide(SETTINGS_SUBKEY);
+        let value_name = to_wide(NOTIFICATIONS_VALUE_NAME);
+        unsafe {
+            let mut hkey = HKEY::default();
+            let rc = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            );
+            if rc != ERROR_SUCCESS {
+                return true;
+            }
+            let mut value = 1u32;
+            let mut size = size_of::<u32>() as u32;
+            let qrc = RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                None,
+                Some(&mut value as *mut u32 as *mut u8),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(hkey);
+            if qrc == ERROR_SUCCESS && size == size_of::<u32>() as u32 {
+                value != 0
+            } else {
+                true
+            }
+        }
+    }
+
+    pub fn reg_set_notifications_enabled(enabled: bool) -> Result<(), String> {
+        let subkey = to_wide(SETTINGS_SUBKEY);
+        let value_name = to_wide(NOTIFICATIONS_VALUE_NAME);
+
+        unsafe {
+            let mut hkey = HKEY::default();
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if rc != ERROR_SUCCESS {
+                return Err(format!("RegCreateKeyExW failed: {:?}", rc));
+            }
+            let data: u32 = if enabled { 1 } else { 0 };
+            let byte_slice =
+                std::slice::from_raw_parts(&data as *const u32 as *const u8, size_of::<u32>());
+            let wrc = RegSetValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                0,
+                REG_DWORD,
+                Some(byte_slice),
+            );
+            let _ = RegCloseKey(hkey);
+            if wrc == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(format!("RegSetValueExW failed: {:?}", wrc))
+            }
+        }
+    }
+
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -941,5 +1145,18 @@ mod tests {
         // Center (8,8) must be opaque
         let center_alpha = buf[(8 * 16 + 8) * 4 + 3];
         assert_eq!(center_alpha, 0xFF);
+    }
+
+    #[test]
+    fn notifications_enabled_by_default_and_formatted_safely() {
+        assert!(TrayStatus::default().notifications_enabled);
+        let (title, body) = format_switch_notification("Windows");
+        assert_eq!(title, "AirBridge");
+        assert_eq!(body, "Switched audio to Windows");
+
+        let long_owner = "P".repeat(400);
+        let (t2, b2) = format_switch_notification(&long_owner);
+        assert!(t2.encode_utf16().count() <= 63);
+        assert!(b2.encode_utf16().count() <= 255);
     }
 }
