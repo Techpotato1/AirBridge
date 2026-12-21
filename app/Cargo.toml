@@ -1,6 +1,6 @@
 [package]
 name = "airbridge"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 default-run = "airbridge"
 description = "AirBridge Phase 3 Windows 11 System-Tray Smart Routing App & L2CAP Probe"
